@@ -3,6 +3,7 @@ use cassis_core::routing::{
     fetch_announcements, RouteAnnouncement, DEFAULT_NOSTR_RELAYS, TEST_NOSTR_RELAYS,
 };
 use leptos::prelude::*;
+use ritualistic::{Event, Filter, Kind, Metadata, Occurrence, PubKey, SubscriptionOptions};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use wasm_bindgen::prelude::*;
@@ -13,6 +14,18 @@ const TEST_CHAINS: [&str; 4] = ["testnet", "mutinynet", "signet", "regtest"];
 
 /// localStorage key of the last used [`Settings`].
 const SETTINGS_KEY: &str = "cassis-explorer.settings";
+
+/// Relays commonly holding kind-0 metadata, asked for the nodes' profiles
+/// alongside the relays their routes came from.
+const METADATA_RELAYS: [&str; 4] = [
+    "wss://purplepag.es",
+    "wss://relay.damus.io",
+    "wss://relay.primal.net",
+    "wss://nos.lol",
+];
+
+/// How long to wait for the slowest relay's profiles.
+const PROFILES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// Which money the routes shown move.
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -99,6 +112,52 @@ impl Settings {
     }
 }
 
+/// The `name` in each of `pubkeys`' newest kind-0 metadata, by hex key, from
+/// `relays` and [`METADATA_RELAYS`]. Relays that haven't answered within
+/// [`PROFILES_TIMEOUT`] are left out.
+async fn fetch_names(relays: Vec<String>, pubkeys: Vec<PubKey>) -> BTreeMap<String, String> {
+    if pubkeys.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut relays: BTreeSet<String> = relays.into_iter().collect();
+    relays.extend(METADATA_RELAYS.map(String::from));
+    let relays: Vec<String> = relays.into_iter().collect();
+    let filter = Filter {
+        kinds: Some(vec![Kind(0)]),
+        limit: Some(pubkeys.len()),
+        authors: Some(pubkeys),
+        ..Default::default()
+    };
+    let pool = ritualistic::Network::new();
+    let mut newest: BTreeMap<String, Event> = BTreeMap::new();
+    let collect = async {
+        let mut occurrences = pool
+            .subscribe(&relays, filter, SubscriptionOptions::default())
+            .await;
+        while let Some(Occurrence::Event(event, _)) = occurrences.recv().await {
+            let key = event.pubkey.to_hex();
+            let newer = newest
+                .get(&key)
+                .is_none_or(|current| event.created_at > current.created_at);
+            if newer && event.verify_signature() {
+                newest.insert(key, *event);
+            }
+        }
+    };
+    // On timeout, keep what the faster relays sent.
+    let _ = tokio_with_wasm::alias::time::timeout(PROFILES_TIMEOUT, collect).await;
+    newest
+        .into_iter()
+        .filter_map(|(key, event)| {
+            let name = serde_json::from_str::<Metadata>(&event.content)
+                .ok()?
+                .name?;
+            let name = name.trim();
+            (!name.is_empty()).then(|| (key, name.to_string()))
+        })
+        .collect()
+}
+
 fn is_test_network(network: &NetworkId) -> bool {
     network.param().is_some_and(|p| TEST_CHAINS.contains(&p))
 }
@@ -111,6 +170,8 @@ fn is_test_route(a: &RouteAnnouncement) -> bool {
 #[derive(Clone, PartialEq)]
 struct NodeRow {
     pubkey: String,
+    /// The `name` in the node's kind-0 metadata, if it published one.
+    name: Option<String>,
     autoname: String,
     /// The node's color, from its key's autohue.
     color: String,
@@ -129,6 +190,7 @@ impl From<&RouteAnnouncement> for NodeRow {
     fn from(a: &RouteAnnouncement) -> Self {
         NodeRow {
             pubkey: a.node_pubkey.to_hex(),
+            name: None,
             autoname: a.autoname(),
             color: hue_color(a.autohue()),
             iroh: a.iroh_peer_id.clone(),
@@ -156,6 +218,11 @@ impl NodeRow {
             (true, true) => Some("tagged testmoney"),
             (true, false) => Some("bridges a test chain"),
         }
+    }
+
+    /// The node's published name, or else its autoname.
+    fn display_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.autoname)
     }
 
     /// The start of the node key, as shown next to its autoname.
@@ -200,6 +267,9 @@ const NETWORK_COLORS: [&str; 8] = [
 
 /// Longest network param drawn in the graph; the full name is its tooltip.
 const MAX_NETWORK_PARAM: usize = 22;
+
+/// Longest node name drawn in the graph; the full name is its tooltip.
+const MAX_NODE_NAME: usize = 20;
 
 /// A network name split at `::`: its kind and, if any, its param. Lenient,
 /// so names that don't parse still render.
@@ -320,18 +390,23 @@ fn routes_dot(rows: &[NodeRow]) -> String {
         );
         for pk in pubkeys {
             let node = routers[pk];
-            // Two words a line, so the box stays compact.
-            let words: Vec<&str> = node.autoname.split('-').collect();
-            let label = words
-                .chunks(2)
-                .map(|w| w.join("-"))
-                .collect::<Vec<_>>()
-                .join("\n");
+            let label = match &node.name {
+                Some(name) => truncate(name, MAX_NODE_NAME),
+                // Two words a line, so the box stays compact.
+                None => {
+                    let words: Vec<&str> = node.autoname.split('-').collect();
+                    words
+                        .chunks(2)
+                        .map(|w| w.join("-"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            };
             dot += &format!(
                 "n{i}_{} [label={}, tooltip={}, fillcolor=\"{}\"];\n",
                 router(pk),
                 dot_quote(&label),
-                dot_quote(&format!("{}\n{pk}", node.autoname)),
+                dot_quote(&format!("{}\n{pk}", node.display_name())),
                 node.color,
             );
         }
@@ -346,20 +421,25 @@ fn routes_dot(rows: &[NodeRow]) -> String {
             r.color,
             dot_quote(&format!(
                 "{}: {} → {}, {} msat + {} ppm",
-                r.autoname, r.from, r.to, r.fee_base_msat, r.fee_ppm
+                r.display_name(),
+                r.from,
+                r.to,
+                r.fee_base_msat,
+                r.fee_ppm
             )),
         );
     }
     dot + "}\n"
 }
 
-/// A node's color swatch and autoname.
+/// A node's color swatch and name (its autoname if it published none).
 #[component]
 fn NodeName(row: NodeRow) -> impl IntoView {
+    let title = format!("{}\n{}", row.autoname, row.pubkey);
     view! {
-        <span class="node-name" title=row.pubkey.clone()>
+        <span class="node-name" title=title>
             <span class="swatch" style=format!("background: {}", row.color)></span>
-            <span class="cell">{row.autoname.clone()}</span>
+            <span class="cell">{row.display_name().to_string()}</span>
         </span>
     }
 }
@@ -398,7 +478,8 @@ fn RouteDetails(row: NodeRow) -> impl IntoView {
             <div class="identity">
                 <span class="swatch big" style=format!("background: {}", row.color)></span>
                 <div class="identity-text">
-                    <div class="autoname">{row.autoname.clone()}</div>
+                    <div class="autoname">{row.display_name().to_string()}</div>
+                    {row.name.is_some().then(|| view! { <div class="key">{row.autoname.clone()}</div> })}
                     <div class="mono key">{row.pubkey.clone()}</div>
                 </div>
             </div>
@@ -496,6 +577,24 @@ fn App() -> impl IntoView {
     let announcements = Memo::new(move |_| resource.get().and_then(|r| r.ok()).unwrap_or_default());
     let error = Memo::new(move |_| resource.get().and_then(|r| r.err()));
 
+    // The nodes' kind-0 names, asked for once their announcements are in.
+    // Not a resource, so the routes show without waiting for them; names
+    // only accumulate, so a late answer for older relays does no harm.
+    let names = RwSignal::new(BTreeMap::<String, String>::new());
+    Effect::new(move |_| {
+        let relays: Vec<String> = relays.get().into_iter().collect();
+        let pubkeys: Vec<PubKey> = announcements.with(|all| {
+            let mut pubkeys: Vec<PubKey> = all.iter().map(|a| a.node_pubkey).collect();
+            pubkeys.sort_by_key(|pk| pk.to_hex());
+            pubkeys.dedup();
+            pubkeys
+        });
+        leptos::task::spawn_local(async move {
+            let found = fetch_names(relays, pubkeys).await;
+            names.update(|n| n.extend(found));
+        });
+    });
+
     // Announcements matching the money filter, before the network one.
     let by_money = Memo::new(move |_| {
         let money = money.get();
@@ -521,10 +620,14 @@ fn App() -> impl IntoView {
     });
     let rows = Memo::new(move |_| {
         let hidden = hidden.get();
+        let names = names.get();
         by_money.with(|all| {
             all.iter()
                 .filter(|a| !hidden.contains(&a.from.0) && !hidden.contains(&a.to.0))
-                .map(NodeRow::from)
+                .map(|a| NodeRow {
+                    name: names.get(&a.node_pubkey.to_hex()).cloned(),
+                    ..NodeRow::from(a)
+                })
                 .collect::<Vec<_>>()
         })
     });
