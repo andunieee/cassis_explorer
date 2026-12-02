@@ -406,7 +406,10 @@ fn routes_dot(rows: &[NodeRow]) -> String {
                 "n{i}_{} [label={}, tooltip={}, fillcolor=\"{}\"];\n",
                 router(pk),
                 dot_quote(&label),
-                dot_quote(&format!("{}\n{pk}", node.display_name())),
+                dot_quote(&match &node.name {
+                    Some(name) => format!("{name}\n{}\n{pk}", node.autoname),
+                    None => format!("{}\n{pk}", node.autoname),
+                }),
                 node.color,
             );
         }
@@ -899,6 +902,10 @@ fn App() -> impl IntoView {
                                             <tr on:click=move |_| selected.set(Some(open.clone()))>
                                                 <td>
                                                     <NodeName row=r.clone() />
+                                                    {r
+                                                        .name
+                                                        .is_some()
+                                                        .then(|| view! { <div class="key">{r.autoname.clone()}</div> })}
                                                     <div class="mono key">{r.short_key()}</div>
                                                 </td>
                                                 <td>
